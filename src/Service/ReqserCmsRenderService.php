@@ -4,6 +4,7 @@ namespace Reqser\Plugin\Service;
 
 use Psr\Log\LoggerInterface;
 use Reqser\Plugin\Exception\CmsElementRenderException;
+use Reqser\Plugin\Exception\CmsRenderContextException;
 use Shopware\Core\Content\Cms\Aggregate\CmsSlot\CmsSlotCollection;
 use Shopware\Core\Content\Cms\Aggregate\CmsSlot\CmsSlotEntity;
 use Shopware\Core\Content\Cms\DataResolver\CmsSlotsDataResolver;
@@ -18,6 +19,7 @@ use Shopware\Core\Framework\DataAbstractionLayer\Search\Sorting\FieldSorting;
 use Shopware\Core\Framework\Struct\ArrayEntity;
 use Shopware\Core\Framework\Uuid\Uuid;
 use Shopware\Core\System\SalesChannel\Context\AbstractSalesChannelContextFactory;
+use Shopware\Core\System\SalesChannel\Context\SalesChannelContextService;
 use Shopware\Core\System\SalesChannel\SalesChannelContext;
 use Symfony\Component\HttpFoundation\Request;
 use Twig\Environment as TwigEnvironment;
@@ -25,10 +27,18 @@ use Twig\Error\LoaderError;
 
 /**
  * Renders a single CMS slot to HTML using Shopware's element resolvers and storefront Twig templates.
+ *
+ * @see \Tests\Integration\Shopware\T02_Plugin\T18_RenderElementSalesChannelTest Ticket 410, the render has to run in the sales channel the page runs in
  */
 class ReqserCmsRenderService
 {
-    private SalesChannelContext|null $cachedSalesChannelContext = null;
+    /**
+     * Contexts built by this instance, keyed by `{salesChannelId}|{languageId}`. The key
+     * `default|default` is the oldest active Storefront channel in its own language.
+     *
+     * @var array<string, SalesChannelContext>
+     */
+    private array $cachedSalesChannelContexts = [];
 
     /**
      * @param EntityRepository<\Shopware\Core\System\SalesChannel\SalesChannelCollection> $salesChannelRepository
@@ -46,17 +56,34 @@ class ReqserCmsRenderService
     /**
      * Render CMS element data to HTML
      *
+     * Without `$salesChannelId` the element renders in the oldest active Storefront sales
+     * channel, as it always did. With it, the element renders in that channel (and in
+     * `$languageId`, when given), the context a visitor's page runs in. A resolver that
+     * depends on the channel (its theme, its domain) then fills `element.data` like the page.
+     *
      * @param string $type
      * @param array<string, mixed> $config
-     * @return string
+     * @param string|null $salesChannelId Lowercase hex id of an active Storefront channel
+     * @param string|null $languageId Lowercase hex id of a language the channel has
+     * @return array{html: string, salesChannelId: string, languageId: string} `html` is Base64
      * @throws \RuntimeException If the template is missing or no storefront sales channel exists
+     * @throws CmsRenderContextException If the channel or the language cannot be used
      * @throws CmsElementRenderException If the element cannot be rendered in isolation (degradable)
      */
-    public function renderCmsElement(string $type, array $config, Context $frameworkContext): string
-    {
-        $html = $this->renderElementTemplate($type, $config, $frameworkContext);
+    public function renderCmsElement(
+        string $type,
+        array $config,
+        Context $frameworkContext,
+        string|null $salesChannelId = null,
+        string|null $languageId = null
+    ): array {
+        $rendered = $this->renderElementTemplate($type, $config, $frameworkContext, $salesChannelId, $languageId);
 
-        return base64_encode($html);
+        return [
+            'html' => base64_encode($rendered['html']),
+            'salesChannelId' => $rendered['salesChannelId'],
+            'languageId' => $rendered['languageId'],
+        ];
     }
 
     /**
@@ -64,10 +91,15 @@ class ReqserCmsRenderService
      *
      * @param string $type
      * @param array<string, mixed> $config
-     * @return string
+     * @return array{html: string, salesChannelId: string, languageId: string}
      */
-    private function renderElementTemplate(string $type, array $config, Context $frameworkContext): string
-    {
+    private function renderElementTemplate(
+        string $type,
+        array $config,
+        Context $frameworkContext,
+        string|null $salesChannelId,
+        string|null $languageId
+    ): array {
         $templatePath = '@Storefront/storefront/element/cms-element-' . $type . '.html.twig';
 
         $this->templateFinder->reset();
@@ -83,16 +115,22 @@ class ReqserCmsRenderService
             );
         }
 
-        $salesChannelContext = $this->getSalesChannelContext($frameworkContext);
+        $salesChannelContext = $this->getSalesChannelContext($frameworkContext, $salesChannelId, $languageId);
 
         // A per-element render failure is degradable.
         try {
             $slot = $this->buildResolvedSlot($type, $config, $salesChannelContext);
 
-            return $this->twig->render($resolvedTemplate, [
+            $html = $this->twig->render($resolvedTemplate, [
                 'context' => $salesChannelContext,
                 'element' => $slot,
             ]);
+
+            return [
+                'html' => $html,
+                'salesChannelId' => $salesChannelContext->getSalesChannelId(),
+                'languageId' => $salesChannelContext->getContext()->getLanguageId(),
+            ];
         } catch (\Throwable $e) {
             throw CmsElementRenderException::forType($type, $e);
         }
@@ -143,12 +181,40 @@ class ReqserCmsRenderService
         return $data;
     }
 
-    private function getSalesChannelContext(Context $frameworkContext): SalesChannelContext
-    {
-        if ($this->cachedSalesChannelContext !== null) {
-            return $this->cachedSalesChannelContext;
+    /**
+     * @throws CmsRenderContextException If a given channel or language cannot be used
+     */
+    private function getSalesChannelContext(
+        Context $frameworkContext,
+        string|null $requestedSalesChannelId = null,
+        string|null $requestedLanguageId = null
+    ): SalesChannelContext {
+        $cacheKey = ($requestedSalesChannelId ?? 'default') . '|' . ($requestedLanguageId ?? 'default');
+
+        if (isset($this->cachedSalesChannelContexts[$cacheKey])) {
+            return $this->cachedSalesChannelContexts[$cacheKey];
         }
 
+        $salesChannelId = $requestedSalesChannelId === null
+            ? $this->findOldestStorefrontChannelId($frameworkContext)
+            : $this->assertUsableChannel($requestedSalesChannelId, $requestedLanguageId, $frameworkContext);
+
+        $options = [];
+        if ($requestedLanguageId !== null) {
+            $options[SalesChannelContextService::LANGUAGE_ID] = $requestedLanguageId;
+        }
+
+        $this->cachedSalesChannelContexts[$cacheKey] = $this->salesChannelContextFactory->create(
+            Uuid::randomHex(),
+            $salesChannelId,
+            $options
+        );
+
+        return $this->cachedSalesChannelContexts[$cacheKey];
+    }
+
+    private function findOldestStorefrontChannelId(Context $frameworkContext): string
+    {
         $criteria = new Criteria();
         $criteria->addFilter(new EqualsFilter('typeId', Defaults::SALES_CHANNEL_TYPE_STOREFRONT));
         $criteria->addFilter(new EqualsFilter('active', true));
@@ -167,12 +233,35 @@ class ReqserCmsRenderService
             );
         }
 
-        $this->cachedSalesChannelContext = $this->salesChannelContextFactory->create(
-            Uuid::randomHex(),
-            $salesChannelId,
-            []
-        );
+        return $salesChannelId;
+    }
 
-        return $this->cachedSalesChannelContext;
+    /**
+     * The channel has to exist, be active and be a Storefront. A given language has to be one
+     * of the channel's languages. There is no fallback: a caller that names a channel wants
+     * that channel.
+     */
+    private function assertUsableChannel(
+        string $salesChannelId,
+        string|null $languageId,
+        Context $frameworkContext
+    ): string {
+        $criteria = new Criteria([$salesChannelId]);
+        $criteria->addFilter(new EqualsFilter('typeId', Defaults::SALES_CHANNEL_TYPE_STOREFRONT));
+        $criteria->addFilter(new EqualsFilter('active', true));
+
+        if ($this->salesChannelRepository->searchIds($criteria, $frameworkContext)->firstId() === null) {
+            throw CmsRenderContextException::unusableChannel($salesChannelId);
+        }
+
+        if ($languageId !== null) {
+            $criteria->addFilter(new EqualsFilter('languages.id', $languageId));
+
+            if ($this->salesChannelRepository->searchIds($criteria, $frameworkContext)->firstId() === null) {
+                throw CmsRenderContextException::unusableLanguage($salesChannelId, $languageId);
+            }
+        }
+
+        return $salesChannelId;
     }
 }

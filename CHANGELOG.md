@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.0.46/1.7.46/1.6.46/1.5.46 12.2026
+- `cms/render-element`: optional `salesChannelId` and `languageId` render the element in the sales channel and language of the page; the response reports the ones used; an unusable channel or language answers 400
+
 ## 2.0.45/1.7.45/1.6.45/1.5.45 11.2026
 - `translation-tables/{table}`: reports `writeProtectedRows` and `writeProtectedScopes` for fields carrying the DAL `WriteProtected` flag; the column route adds `rowDetails.writeProtected`
 
