@@ -7,6 +7,7 @@ use Reqser\Plugin\Core\Api\Attribute\ReqserApiAuth;
 use Reqser\Plugin\Service\ReqserCmsRenderService;
 use Reqser\Plugin\Service\ReqserCmsTwigFileService;
 use Shopware\Core\Framework\Context;
+use Shopware\Core\Framework\Uuid\Uuid;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -87,6 +88,10 @@ class ReqserCmsApiController extends AbstractController
     /**
      * API endpoint to render a CMS element
      *
+     * Body: `type`, `config`, and since 2.0.46 the optional `salesChannelId` and `languageId`.
+     * Without them the oldest active Storefront channel is used. A channel that is missing,
+     * inactive or not a Storefront, or a language the channel lacks, answers 400.
+     *
      * @param Request $request
      * @param Context $context
      * @return JsonResponse
@@ -146,17 +151,53 @@ class ReqserCmsApiController extends AbstractController
                 ], 400);
             }
 
+            // Optional render context since 2.0.46: the sales channel and language the page runs in
+            $salesChannelId = $data['salesChannelId'] ?? null;
+            $languageId = $data['languageId'] ?? null;
+
+            foreach (['salesChannelId' => $salesChannelId, 'languageId' => $languageId] as $name => $value) {
+                if ($value !== null && (!\is_string($value) || !Uuid::isValid($value))) {
+                    return new JsonResponse([
+                        'success' => false,
+                        'error' => 'Invalid parameter',
+                        'message' => 'The parameter "' . $name . '" must be a valid UUID',
+                    ], 400);
+                }
+            }
+
+            if ($languageId !== null && $salesChannelId === null) {
+                return new JsonResponse([
+                    'success' => false,
+                    'error' => 'Invalid parameter',
+                    'message' => 'The parameter "languageId" needs "salesChannelId"',
+                ], 400);
+            }
+
             // Render the CMS element
-            $renderedHtml = $this->cmsRenderService->renderCmsElement($type, $config, $context);
+            $rendered = $this->cmsRenderService->renderCmsElement(
+                $type,
+                $config,
+                $context,
+                $salesChannelId !== null ? strtolower($salesChannelId) : null,
+                $languageId !== null ? strtolower($languageId) : null
+            );
 
             return new JsonResponse([
                 'success' => true,
                 'data' => [
-                    'html' => $renderedHtml  // Base64 encoded HTML
+                    'html' => $rendered['html'],  // Base64 encoded HTML
+                    'salesChannelId' => $rendered['salesChannelId'],
+                    'languageId' => $rendered['languageId'],
                 ],
                 'timestamp' => date('Y-m-d H:i:s')
             ]);
 
+        } catch (\Reqser\Plugin\Exception\CmsRenderContextException $e) {
+            return new JsonResponse([
+                'success' => false,
+                'error' => 'Invalid parameter',
+                'message' => $e->getMessage(),
+            ], 400);
         } catch (\Reqser\Plugin\Exception\CmsElementRenderException $e) {
             // Element cannot be rendered in isolation — degrade to a structured 200 so the caller skips it.
             $previous = $e->getPrevious();
